@@ -21,7 +21,7 @@ from fastapi.responses import Response, StreamingResponse
 from sqlalchemy.orm import Session
 from ..database import get_db
 from ..dependencies import get_current_user
-from ..models.models import User, VectorizedConversation
+from ..models.models import User, VectorizedConversation, ChatMessage
 from ..schemas.chat_schema import (
     ChatMessageRequest,
     ChatMessageResponse,
@@ -92,6 +92,49 @@ async def send_message(
     except Exception as e:
         logger.error(f"Error processing message for user {current_user.id}: {e}")
         raise HTTPException(status_code=500, detail="Failed to process message")
+
+
+@router.get("/messages")
+async def get_today_messages(
+    child_id: int | None = None,
+    current_user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+):
+    """
+    Return the current user's persisted chat messages for TODAY, in chronological order.
+
+    The frontend uses this to rehydrate the chat when the user returns to the screen.
+    Only today's messages are returned (24h per-day session); older rows are retained in
+    the DB for the memory/analytics system but are not displayed.
+
+    Parents may pass `child_id` to load the conversation associated with a specific child.
+    """
+    try:
+        query = db.query(ChatMessage).filter(
+            ChatMessage.user_id == current_user.id,
+            ChatMessage.conversation_date == date.today(),
+        )
+        if child_id is not None:
+            query = query.filter(ChatMessage.child_id == child_id)
+
+        messages = query.order_by(ChatMessage.created_at.asc()).all()
+
+        return [
+            {
+                "id": m.id,
+                "sender": "user" if m.role == "user" else "ai",
+                "role": m.role,
+                "content_type": m.content_type,
+                "content": m.content,
+                "media_url": m.media_url,
+                "child_id": m.child_id,
+                "created_at": m.created_at,
+            }
+            for m in messages
+        ]
+    except Exception as e:
+        logger.error(f"Error retrieving today's messages for user {current_user.id}: {e}")
+        raise HTTPException(status_code=500, detail="Failed to retrieve messages")
 
 
 @router.post("/history", response_model=ConversationHistoryResponse)

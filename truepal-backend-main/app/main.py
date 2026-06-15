@@ -47,9 +47,18 @@ async def lifespan(app: FastAPI):
 app = FastAPI(title="TruePal API", lifespan=lifespan)
 
 # --- إعدادات CORS (عشان الفرونت يكلم الباك) ---
+# Allowed origins are read from the ALLOWED_ORIGINS env var (comma-separated).
+# Using explicit origins is required when allow_credentials=True (wildcard is invalid/insecure).
+_default_origins = "http://localhost:8000,http://localhost:19006,exp://127.0.0.1:19000"
+ALLOWED_ORIGINS = [
+    origin.strip()
+    for origin in os.getenv("ALLOWED_ORIGINS", _default_origins).split(",")
+    if origin.strip()
+]
+
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=["*"],
+    allow_origins=ALLOWED_ORIGINS,
     allow_credentials=True,
     allow_methods=["*"],
     allow_headers=["*"],

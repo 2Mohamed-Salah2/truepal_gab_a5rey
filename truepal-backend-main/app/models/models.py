@@ -1,8 +1,34 @@
 from datetime import datetime, date
 from typing import List, Optional
-from sqlalchemy import ForeignKey, String, DateTime, Date, Boolean, Integer, Float, Text
+from sqlalchemy import ForeignKey, String, DateTime, Date, Boolean, Integer, Float, Text, Index
 from sqlalchemy.orm import Mapped, mapped_column, relationship
 from ..database import Base
+
+
+class ChatMessage(Base):
+    """Persisted chat messages.
+
+    Rows are kept permanently for the memory / analytics system. The frontend only
+    DISPLAYS messages whose conversation_date is today (a 24h per-day session), but old
+    rows are never deleted here.
+    """
+    __tablename__ = "chat_messages"
+
+    id: Mapped[int] = mapped_column(primary_key=True)
+    user_id: Mapped[int] = mapped_column(ForeignKey("users.id"), index=True)
+    # For parent messages: which child this conversation is about (nullable for child's own chat)
+    child_id: Mapped[Optional[int]] = mapped_column(ForeignKey("users.id"), nullable=True, index=True)
+    role: Mapped[str] = mapped_column(String(10))  # "user" | "assistant"
+    content_type: Mapped[str] = mapped_column(String(10), default="text")  # "text" | "image" | "audio"
+    content: Mapped[str] = mapped_column(Text)  # message text or transcript
+    media_url: Mapped[Optional[str]] = mapped_column(String(500), nullable=True)  # image/audio URL
+    conversation_date: Mapped[date] = mapped_column(Date, index=True)
+    is_parent: Mapped[bool] = mapped_column(Boolean, default=False)
+    created_at: Mapped[datetime] = mapped_column(DateTime, default=datetime.utcnow)
+
+    __table_args__ = (
+        Index("ix_chat_messages_user_conversation_date", "user_id", "conversation_date"),
+    )
 
 class User(Base):
     __tablename__ = "users"
@@ -193,7 +219,7 @@ class RedemptionRequest(Base):
     
     id: Mapped[int] = mapped_column(primary_key=True)
     child_id: Mapped[int] = mapped_column(ForeignKey("users.id"))
-    reward_id: Mapped[int] = mapped_column(ForeignKey("rewards.id") if "rewards" in locals() else String(50))  # Flexible reference
+    reward_id: Mapped[Optional[int]] = mapped_column(ForeignKey("rewards.id"), nullable=True)
     reward_name: Mapped[str] = mapped_column(String(200))
     points_cost: Mapped[int] = mapped_column(Integer)
     points_frozen: Mapped[int] = mapped_column(Integer)  # Amount frozen pending approval

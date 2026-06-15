@@ -1,7 +1,9 @@
+from datetime import datetime
 from fastapi import APIRouter, Depends, HTTPException, status
 from fastapi.security import OAuth2PasswordRequestForm
 from sqlalchemy.orm import Session
 from typing import Annotated
+from jose import JWTError, jwt
 
 # Import local modules
 from ..database import get_db
@@ -88,9 +90,65 @@ def login_for_access_token(
             headers={"WWW-Authenticate": "Bearer"},
         )
     
-    # 3. Create Token
+    # 3. Create access + refresh tokens
     access_token = security.create_access_token(data={"sub": user.username})
-    return {"access_token": access_token, "token_type": "bearer"}
+    refresh_token, refresh_expires = security.create_refresh_token(data={"sub": user.username})
+
+    # 4. Persist the refresh session
+    session = models.AuthSession(
+        user_id=user.id,
+        refresh_token=refresh_token,
+        device_info=None,
+        expires_at=refresh_expires,
+    )
+    db.add(session)
+    db.commit()
+
+    return {
+        "access_token": access_token,
+        "token_type": "bearer",
+        "refresh_token": refresh_token,
+    }
+
+# --- REFRESH TOKEN ---
+@router.post("/refresh", response_model=schemas.Token)
+def refresh_access_token(payload: schemas.RefreshRequest, db: Session = Depends(get_db)):
+    credentials_exception = HTTPException(
+        status_code=status.HTTP_401_UNAUTHORIZED,
+        detail="Could not validate refresh token",
+        headers={"WWW-Authenticate": "Bearer"},
+    )
+
+    # 1. Validate JWT signature/expiry
+    try:
+        decoded = jwt.decode(payload.refresh_token, security.SECRET_KEY, algorithms=[security.ALGORITHM])
+        username = decoded.get("sub")
+        if username is None or decoded.get("type") != "refresh":
+            raise credentials_exception
+    except JWTError:
+        raise credentials_exception
+
+    # 2. Validate the session exists and is not expired
+    session = db.query(models.AuthSession).filter(
+        models.AuthSession.refresh_token == payload.refresh_token
+    ).first()
+    if not session or session.expires_at < datetime.utcnow():
+        raise credentials_exception
+
+    # 3. Issue a fresh access token
+    access_token = security.create_access_token(data={"sub": username})
+    return {"access_token": access_token, "token_type": "bearer", "refresh_token": payload.refresh_token}
+
+# --- LOGOUT (revoke refresh session) ---
+@router.post("/logout")
+def logout(payload: schemas.RefreshRequest, db: Session = Depends(get_db)):
+    session = db.query(models.AuthSession).filter(
+        models.AuthSession.refresh_token == payload.refresh_token
+    ).first()
+    if session:
+        db.delete(session)
+        db.commit()
+    return {"message": "Logged out"}
 
 # --- PROFILE (Protected) ---
 @router.get("/me", response_model=schemas.UserRead)
