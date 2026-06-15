@@ -18,7 +18,7 @@ def get_tool_definitions() -> List[Dict[str, Any]]:
             "type": "function",
             "function": {
                 "name": "create_mission",
-                "description": "Create a new mission/goal for the child when parent requests or when naturally emerging from conversation. Use when parent says 'work on X' or 'help with Y', or when child expresses interest in a challenge.",
+                "description": "Create a new mission/goal for a child when parent requests or when naturally emerging from conversation. Use when parent says 'work on X' or 'help with Y', or when child expresses interest in a challenge. In PARENT mode you MUST identify which child via child_ref (the child's name or a distinguishing feature being discussed).",
                 "parameters": {
                     "type": "object",
                     "properties": {
@@ -43,6 +43,10 @@ def get_tool_definitions() -> List[Dict[str, Any]]:
                             "type": "string",
                             "enum": ["easy", "medium", "hard"],
                             "description": "Mission difficulty level"
+                        },
+                        "child_ref": {
+                            "type": "string",
+                            "description": "PARENT mode only: the name or distinguishing feature of the child this mission is for (e.g., 'Ahmed', 'the younger one working on patience'). Omit in child mode."
                         }
                     },
                     "required": ["title", "description", "related_trait", "points", "difficulty"]
@@ -53,7 +57,7 @@ def get_tool_definitions() -> List[Dict[str, Any]]:
             "type": "function",
             "function": {
                 "name": "complete_mission",
-                "description": "Mark a mission as completed when child confirms they finished it in conversation. Awards points and updates traits automatically.",
+                "description": "Mark a mission as completed when the child confirms they finished it in conversation. Awards points and updates traits automatically.",
                 "parameters": {
                     "type": "object",
                     "properties": {
@@ -70,10 +74,15 @@ def get_tool_definitions() -> List[Dict[str, Any]]:
             "type": "function",
             "function": {
                 "name": "get_pending_missions",
-                "description": "Retrieve all incomplete missions for the child. Use at conversation start to check what's pending.",
+                "description": "Retrieve all incomplete missions. In child mode returns the child's own missions. In PARENT mode, pass child_ref (name or distinguishing feature) to get a specific child's missions.",
                 "parameters": {
                     "type": "object",
-                    "properties": {},
+                    "properties": {
+                        "child_ref": {
+                            "type": "string",
+                            "description": "PARENT mode only: the name or distinguishing feature of the child whose missions to retrieve."
+                        }
+                    },
                     "required": []
                 }
             }
@@ -103,7 +112,7 @@ def get_tool_definitions() -> List[Dict[str, Any]]:
             "type": "function",
             "function": {
                 "name": "update_trait",
-                "description": "Update a child's trait score based on observed behavior in conversation. Use this when you notice positive or negative trait behaviors. Examples: +2 for showing patience, -1 for interrupting, +3 for completing responsibility task, +1 for managing emotions well.",
+                "description": "Update a child's trait score based on observed behavior in conversation. Use this when you notice positive or negative trait behaviors. Examples: +2 for showing patience, -1 for interrupting, +3 for completing responsibility task, +1 for managing emotions well. In PARENT mode, pass child_ref to identify which child.",
                 "parameters": {
                     "type": "object",
                     "properties": {
@@ -119,6 +128,10 @@ def get_tool_definitions() -> List[Dict[str, Any]]:
                         "reason": {
                             "type": "string",
                             "description": "Brief explanation of why the trait is being updated"
+                        },
+                        "child_ref": {
+                            "type": "string",
+                            "description": "PARENT mode only: the name or distinguishing feature of the child whose trait to update."
                         }
                     },
                     "required": ["trait_name", "change", "reason"]
@@ -195,6 +208,23 @@ def get_tool_definitions() -> List[Dict[str, Any]]:
                         }
                     },
                     "required": ["story_id"]
+                }
+            }
+        },
+        {
+            "type": "function",
+            "function": {
+                "name": "get_child_status",
+                "description": "PARENT mode: get a snapshot (traits, pending missions, recent concerns) for a specific child identified by name or a distinguishing feature. Use this to ground answers about a particular child before responding.",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "child_ref": {
+                            "type": "string",
+                            "description": "The name or distinguishing feature of the child (e.g., 'Sara', 'the one who struggles with confidence')."
+                        }
+                    },
+                    "required": ["child_ref"]
                 }
             }
         },
