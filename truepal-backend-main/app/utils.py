@@ -5,9 +5,11 @@ This module centralizes common validation, normalization, and calculation logic
 to avoid code duplication.
 """
 
+from typing import List, Optional
+from datetime import date
 from fastapi import HTTPException, status
 from sqlalchemy.orm import Session
-from .models.models import ParentChildLink
+from .models.models import ParentChildLink, User, TraitScore, MissionPlan, Alert
 
 
 # Trait name normalization mapping
@@ -90,6 +92,102 @@ def verify_parent_child_link(
         )
     
     return link
+
+
+def get_linked_children(db: Session, parent_id: int) -> List[User]:
+    """Return all child User rows linked to a parent (supports multiple children)."""
+    return (
+        db.query(User)
+        .join(ParentChildLink, ParentChildLink.child_id == User.id)
+        .filter(ParentChildLink.parent_id == parent_id)
+        .all()
+    )
+
+
+def _calc_age(dob) -> Optional[int]:
+    if not dob:
+        return None
+    today = date.today()
+    return today.year - dob.year - ((today.month, today.day) < (dob.month, dob.day))
+
+
+def build_children_roster(db: Session, parent_id: int) -> List[dict]:
+    """Build a compact snapshot of every linked child for AI context injection.
+
+    Includes distinguishing features (age, gender) plus traits, pending missions and
+    unread concerns so the AI can resolve WHICH child is being discussed from context,
+    not just by name.
+    """
+    children = get_linked_children(db, parent_id)
+    roster = []
+    for child in children:
+        traits = db.query(TraitScore).filter(TraitScore.child_id == child.id).all()
+        pending = (
+            db.query(MissionPlan)
+            .filter(
+                MissionPlan.child_id == child.id,
+                MissionPlan.status.in_(["proposed", "accepted", "in_progress"]),
+            )
+            .all()
+        )
+        unread_alerts = (
+            db.query(Alert)
+            .filter(Alert.child_id == child.id, Alert.is_read == False)
+            .count()
+        )
+        roster.append({
+            "id": child.id,
+            "name": child.name,
+            "age": _calc_age(child.date_of_birth),
+            "gender": child.gender or "",
+            "traits": {t.trait_name: t.score for t in traits},
+            "pending_missions": [{"id": m.id, "title": m.title, "trait": m.target_trait} for m in pending],
+            "unread_alerts": unread_alerts,
+        })
+    return roster
+
+
+def resolve_child_from_ref(db: Session, parent_id: int, child_ref: Optional[str]) -> Optional[User]:
+    """Best-effort resolution of which linked child a parent is referring to.
+
+    Matching is multi-signal: exact/partial name match first, then a distinguishing
+    feature mentioned in child_ref (a trait name, gender, or 'younger'/'older').
+    Returns the matched child, or None if ambiguous / no match (caller should then ask
+    the parent to clarify rather than guess).
+    """
+    children = get_linked_children(db, parent_id)
+    if not children:
+        return None
+    if len(children) == 1:
+        return children[0]
+    if not child_ref:
+        return None
+
+    ref = child_ref.strip().lower()
+
+    # 1. Exact name match
+    for c in children:
+        if c.name and c.name.lower() == ref:
+            return c
+    # 2. Partial name match (unique)
+    name_hits = [c for c in children if c.name and c.name.lower() in ref]
+    if len(name_hits) == 1:
+        return name_hits[0]
+    # 3. Gender feature (unique)
+    gender_hits = [c for c in children if c.gender and c.gender.lower() in ref]
+    if len(gender_hits) == 1:
+        return gender_hits[0]
+    # 4. Age feature (younger / older), unique by extreme
+    ages = [(c, _calc_age(c.date_of_birth)) for c in children]
+    ages = [(c, a) for c, a in ages if a is not None]
+    if ages:
+        if "younger" in ref or "youngest" in ref or "small" in ref:
+            return min(ages, key=lambda x: x[1])[0]
+        if "older" in ref or "oldest" in ref or "big" in ref:
+            return max(ages, key=lambda x: x[1])[0]
+
+    # Ambiguous: let the caller ask for clarification
+    return None
 
 
 def verify_parent_role(user_role: str) -> None:
