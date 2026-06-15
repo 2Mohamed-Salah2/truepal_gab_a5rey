@@ -11,6 +11,7 @@ class ChatMessageRequest(BaseModel):
     mode: str = Field(default="child_mode", description="Conversation mode: parent_mode or child_mode")
     is_voice: bool = Field(default=False, description="Whether message came from voice input")
     image_url: Optional[str] = Field(None, description="Optional image URL or base64 string")
+    target_child_id: Optional[int] = Field(None, description="PARENT mode: optional UI hint for which child is being discussed. The AI may also resolve the child from conversation context.")
     
     class Config:
         json_schema_extra = {
