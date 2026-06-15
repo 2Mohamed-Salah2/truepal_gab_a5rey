@@ -1,0 +1,16 @@
+fastapi
+uvicorn
+python-multipart
+python-dotenv
+chromadb
+openai
+elevenlabs
+numpy
+passlib[bcrypt]
+argon2-cffi
+python-jose
+sqlAlchemy
+pydantic[email]
+psycopg2-binary
+pinecone
+langchain-pinecone

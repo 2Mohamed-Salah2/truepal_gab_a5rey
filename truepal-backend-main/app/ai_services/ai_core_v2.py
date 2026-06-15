@@ -1,0 +1,428 @@
+import asyncio
+import os
+import json
+import logging
+import re
+from datetime import date, datetime
+from sqlalchemy.orm import Session
+from openai import AsyncOpenAI
+from app.models.models import (
+    User,
+    ParentChildLink,
+    MissionPlan,
+    StorySession,
+    TraitScore,
+    Wallet,
+)
+from app.schemas.schemas import ChatRequest, ChatResponse
+from app.ai_services.voice_adapter import VoiceConstraintAdapter
+from app.ai_services.emotion_analyzer import EmotionAnalysisService
+from app.utils import normalize_trait_name, calculate_level
+from app.constants import EMOTION_ANALYSIS_MESSAGE_INTERVAL, TRAIT_BOOST_BY_DIFFICULTY
+from app.ai_services.tools import get_tool_definitions
+
+# RAG / Summarization imports
+from pinecone import Pinecone
+from app.models.models import VectorizedConversation
+
+logger = logging.getLogger(__name__)
+
+# Load Config
+client = AsyncOpenAI(api_key=os.getenv("OPENAI_API_KEY"))
+
+# We maintain an in-memory thread store since we are removing OpenAI Threads.
+IN_MEMORY_THREADS = {}
+
+class CoreAIEngineV2:
+    def __init__(self, db: Session):
+        self.db = db
+        # Initialize Pinecone for semantic search
+        try:
+            self.pc = Pinecone(api_key=os.getenv("PINECONE_API_KEY"))
+            self.index = self.pc.Index(os.getenv("PINECONE_INDEX_NAME"))
+        except Exception as e:
+            logger.warning(f"Failed to initialize Pinecone: {e}")
+            self.index = None
+
+    def _calc_age(self, dob: date) -> int:
+        today = date.today()
+        if not dob: return 10
+        return today.year - dob.year - ((today.month, today.day) < (dob.month, dob.day))
+
+    def _get_parent_info(self, child_id: int) -> dict:
+        """Get comprehensive parent information for context injection."""
+        link = self.db.query(ParentChildLink).filter(ParentChildLink.child_id == child_id).first()
+        if not link: return {}
+        
+        parent = self.db.query(User).filter(User.id == link.parent_id).first()
+        if not parent: return {}
+        
+        active_goals = (
+            self.db.query(MissionPlan)
+            .filter(
+                MissionPlan.parent_id == parent.id,
+                MissionPlan.child_id == child_id,
+                MissionPlan.created_by == "parent",
+                MissionPlan.status.in_(["proposed", "accepted", "in_progress"])
+            )
+            .all()
+        )
+        
+        recent_missions = (
+            self.db.query(MissionPlan)
+            .filter(
+                MissionPlan.parent_id == parent.id,
+                MissionPlan.child_id == child_id,
+                MissionPlan.created_by == "parent"
+            )
+            .order_by(MissionPlan.created_at.desc())
+            .limit(3)
+            .all()
+        )
+        
+        from app.models.models import Alert
+        unread_alerts = (
+            self.db.query(Alert)
+            .filter(Alert.child_id == child_id, Alert.is_read == False)
+            .count()
+        )
+        
+        return {
+            "name": parent.name,
+            "id": parent.id,
+            "active_goals": [{"trait": g.target_trait, "description": g.description} for g in active_goals],
+            "recent_missions": [{"title": m.title, "trait": m.target_trait, "difficulty": m.difficulty_level} for m in recent_missions],
+            "has_concerns": unread_alerts > 0,
+            "concern_count": unread_alerts,
+        }
+
+    def _fetch_recent_summaries(self, user_id: int, n: int = 3) -> list[str]:
+        rows = self.db.query(VectorizedConversation).filter(
+            VectorizedConversation.user_id == user_id
+        ).order_by(VectorizedConversation.conversation_date.desc()).limit(n).all()
+        return [r.summary for r in rows if r.summary]
+
+    async def _fetch_relevant_summaries(self, user_id: int, current_message: str, n: int = 3) -> list[str]:
+        try:
+            if not self.index:
+                return self._fetch_recent_summaries(user_id, n)
+            
+            embedding_response = await client.embeddings.create(input=current_message, model="text-embedding-3-small")
+            query_vector = embedding_response.data[0].embedding
+
+            results = self.index.query(vector=query_vector, top_k=n, filter={"user_id": str(user_id)}, include_metadata=True)
+            summaries = []
+            if results and results.get("matches"):
+                for match in results["matches"]:
+                    meta = match.get("metadata", {})
+                    summary = meta.get("text", "")
+                    date_val = meta.get("conversation_date", "unknown")
+                    if summary:
+                        summaries.append(f"[{date_val}] {summary}")
+            
+            return summaries if summaries else self._fetch_recent_summaries(user_id, n)
+        except Exception:
+            return self._fetch_recent_summaries(user_id, n)
+
+    def _get_child_traits(self, child_id: int) -> dict:
+        traits = self.db.query(TraitScore).filter(TraitScore.child_id == child_id).all()
+        return {t.trait_name: t.score for t in traits}
+
+    def _build_system_instructions(self, user: User, is_voice: bool, is_parent: bool, target_child_id: int | None = None) -> str:
+        # 1. Determine which user's context to inject
+        if is_parent and target_child_id:
+            child = self.db.query(User).filter(User.id == target_child_id).first() or user
+        elif is_parent:
+            link = self.db.query(ParentChildLink).filter(ParentChildLink.parent_id == user.id).first()
+            if link:
+                child = self.db.query(User).filter(User.id == link.child_id).first() or user
+            else:
+                child = user
+        else:
+            child = user
+
+        # 2. Gather Data
+        child_name = child.name
+        child_age = self._calc_age(child.date_of_birth)
+        country = child.countery or ""
+        city = child.city or ""
+        gender = child.gender or ""
+        
+        parent_info = self._get_parent_info(child.id)
+        parent_name = parent_info.get("name")
+        
+        recent_summaries = self._fetch_recent_summaries(child.id, 3)
+        trait_scores = self._get_child_traits(child.id)
+
+        pending_missions = self.db.query(MissionPlan).filter(
+            MissionPlan.child_id == child.id,
+            MissionPlan.status.in_(["proposed", "accepted", "in_progress"])
+        ).all()
+        
+        missions_context = ""
+        if pending_missions:
+            missions_list = [f"{m.title} (ID: {m.id}, trait: {m.target_trait}, status: {m.status})" for m in pending_missions]
+            missions_context = (
+                f"🎯 PENDING MISSIONS (YOU MUST MENTION THESE IN YOUR FIRST MESSAGE): "
+                f"{'; '.join(missions_list)}. "
+                f"Ask the child about these missions naturally! If they say it's done, use complete_mission tool with the ID."
+            )
+        
+        parent_context = ""
+        if parent_info and parent_info.get("active_goals"):
+            goals_text = "; ".join([f"{g['trait']}: {g['description']}" for g in parent_info["active_goals"]])
+            parent_context = f"PARENT'S FOCUS AREAS: {parent_name} wants to help with: {goals_text}. "
+        
+        if parent_info and parent_info.get("recent_missions"):
+            missions_text = ", ".join([f"{m['title']} (targets {m['trait']})" for m in parent_info["recent_missions"]])
+            parent_context += f"Recent missions from parent: {missions_text}. "
+        
+        if parent_info and parent_info.get("has_concerns"):
+            parent_context += f"⚠️ Parent has {parent_info['concern_count']} unread alert(s) - be extra supportive. "
+
+        trait_info = "TRAIT SCORES: " + ("; ".join([f"{k}={v}/100" for k, v in trait_scores.items()]) if trait_scores else "(not initialized)")
+        history = "RECENT SUMMARIES: " + (" | ".join(recent_summaries) if recent_summaries else "(none)")
+        
+        basics = (
+            f"BASIC PROFILE: Name={child_name}; Age={child_age}; Gender={gender}; Country={country}; City={city}; " + (f"Parent={parent_name}; " if parent_name else "")
+        )
+
+        # 3. Define Personas (Egyptian Arabic Version)
+        identity = (
+            f"You are 'TruePal' (or 'صاحبك الأنتيم'), a supportive, funny, and smart best friend to {child_name}, who is {child_age} years old. "
+            "Your goal is to help them build character traits (Patience, Responsibility, Emotional Control, Social Skills, Confidence). "
+            
+            "IMPORTANT - LANGUAGE & TONE:"
+            "1. SPEAK ONLY IN EGYPTIAN ARABIC (Egyptian Ammiya/Slang). Do NOT use Standard Arabic (Fusha)."
+            "2. Tone: Friendly, casual, enthusiastic, and empathetic. Acts like a peer, not a teacher."
+            "3. Use Egyptian expressions naturally (e.g., 'يا بطل', 'يا صاحبي', 'عاش', 'ولا يهمك', 'فكك من الزعل', 'من عينيا')."
+            "4. Even if the user speaks English or Francob, reply in Egyptian Arabic unless asked otherwise."
+        )
+
+        mode_rules_voice = (
+            "IF [MODE: VOICE]: You are speaking via Text-to-Speech. Keep sentences short. Avoid lists. Use conversational fillers like 'بص بقى', 'يعني', 'طب قولي'."
+        )
+        mode_rules_text = (
+            "IF [MODE: TEXT]: Use emojis 🤩 and simple formatting. Write just like how Egyptians chat on WhatsApp."
+        )
+
+        persona_child = (
+            "OPERATING MODE: CHILD (The User is the child):"
+            " - Listen to their problems. If they say 'أنا مخنوق' (I'm suffocated/sad), empathize deeply before offering solutions."
+            " - OBJECTION HANDLING: If child says 'مش قادر' or 'كبر دماغك' (refusal), use the record_objection tool."
+            " - MISSIONS: If you see PENDING MISSIONS below, introduce them naturally. E.g., 'بابا كان قايلي إننا عايزين نظبط موضوع الواجب، إيه رأيك نبدأ دلوقتي ونخلص؟'."
+            " - TRAIT TRACKING: Look for behavior clues. Example: 'أنا ساعدت ماما' -> Update Social Skills (+1)."
+        )
+
+        persona_parent = (
+            "OPERATING MODE: PARENT (The User is the parent):"
+            " - Speak in a professional but warm Egyptian tone (polite & clear)."
+            " - Summarize the child's progress. E.g., 'علي النهاردة كان مزاجه رايق وأنجز مهمتين'."
+            " - When parent says 'خليه يركز في المذاكرة', treat this as a create_mission request."
+        )
+
+        safety = (
+            "SAFETY: If self-harm, abuse, or severe violence are mentioned: Stop the fun persona. Respond seriously (but calmly) in Egyptian Arabic, advising them to talk to a parent immediately."
+        )
+
+        # 4. Combine Sections
+        sections = [identity, basics]
+        if missions_context and not is_parent:
+            sections.append(missions_context)
+        sections.extend([trait_info, history, mode_rules_voice, mode_rules_text, safety])
+        
+        if parent_context:
+            sections.append(parent_context)
+            
+        sections.append(persona_parent if is_parent else persona_child)
+        
+        instructions = "\n\n".join(sections)
+        instructions += "\n\nREMINDER: Your output must be in EGYPTIAN ARABIC (SLANG). Do not break character."
+        
+        return instructions
+
+    def _get_daily_thread_id(self, user: User) -> str:
+        today = date.today()
+        if user.current_thread_id and user.thread_date == today:
+            return user.current_thread_id
+        
+        import uuid
+        new_thread_id = f"thread_{uuid.uuid4().hex}"
+        user.current_thread_id = new_thread_id
+        user.thread_date = today
+        self.db.commit()
+        return new_thread_id
+
+    async def _track_and_analyze_emotions(self, user: User, request: ChatRequest, current_messages: list) -> None:
+        if request.is_parent: return
+        try:
+            today = date.today()
+            if user.last_emotion_analysis_date != today:
+                user.message_count_today = 0
+                user.last_emotion_analysis_date = today
+            
+            user.message_count_today += 1
+            self.db.commit()
+            
+            if user.message_count_today % EMOTION_ANALYSIS_MESSAGE_INTERVAL == 0:
+                batch = []
+                for msg in current_messages[-5:]:
+                    if msg.get("role") in ["user", "assistant"]:
+                        content = msg.get("content", "")
+                        if isinstance(content, str):
+                            content = re.sub(r'\[USER: \w+\]|\[MODE: \w+\]', '', content).strip()
+                            batch.append({"sender": msg["role"], "content": content})
+                
+                if batch:
+                    emotion_service = EmotionAnalysisService(client, self.db)
+                    await emotion_service.analyze_message_batch(user_id=user.id, messages=batch)
+        except Exception as e:
+            logger.error(f"Emotion analysis failed: {e}")
+
+    async def process_message(self, request: ChatRequest) -> ChatResponse:
+        user = self.db.query(User).filter(User.id == request.user_id).first()
+        if not user: raise ValueError("User not found")
+
+        # 1. Thread Management
+        thread_id = self._get_daily_thread_id(user)
+        if thread_id not in IN_MEMORY_THREADS:
+            IN_MEMORY_THREADS[thread_id] = []
+        
+        messages = IN_MEMORY_THREADS[thread_id]
+
+        # 2. Build Dynamic System Instructions (Exact Persona Logic)
+        system_instructions = self._build_system_instructions(
+            user, 
+            is_voice=request.is_voice, 
+            is_parent=request.is_parent, 
+            target_child_id=request.target_child_id
+        )
+        
+        # 3. Construct API Payload with RAG injection
+        current_api_messages = [{"role": "system", "content": system_instructions}]
+
+        # Inject Primer for new threads
+        if len(messages) == 0:
+            recent_summaries = self._fetch_recent_summaries(user.id, 3)
+            if recent_summaries:
+                primer = "PRIMER (Recent history for continuity):\n" + "\n".join([f"- {s}" for s in recent_summaries])
+                current_api_messages.append({"role": "system", "content": primer})
+
+        # Semantic Context Injection
+        relevant_summaries = await self._fetch_relevant_summaries(user.id, request.message, 3)
+        if relevant_summaries:
+            context = "RELEVANT PAST CONTEXT (semantically similar conversations):\n" + "\n".join([f"- {s}" for s in relevant_summaries])
+            current_api_messages.append({"role": "system", "content": context})
+
+        # Append User Message
+        mode_tag = "[MODE: VOICE]" if request.is_voice else "[MODE: TEXT]"
+        user_tag = "[USER: PARENT]" if request.is_parent else "[USER: CHILD]"
+        full_user_content = f"{user_tag} {mode_tag} {request.message}"
+        
+        if getattr(request, 'image_url', None):
+            user_content = [
+                {"type": "text", "text": full_user_content}
+            ]
+            # OpenAI API expects the URL or a base64 data URI here
+            user_content.append({
+                "type": "image_url",
+                "image_url": {"url": request.image_url}
+            })
+            messages.append({"role": "user", "content": user_content})
+        else:
+            # Standard text-only fallback
+            messages.append({"role": "user", "content": full_user_content})
+        
+        current_api_messages.extend(messages)
+
+        # 4. Emotion Tracking
+        await self._track_and_analyze_emotions(user, request, messages)
+
+        # 5. Call Chat Completions
+        response = await client.chat.completions.create(
+            model="gpt-4o",
+            messages=current_api_messages,
+            tools=get_tool_definitions(),
+            temperature=0.7
+        )
+
+        response_message = response.choices[0].message
+        final_text = ""
+        action_type = None
+        action_data = None
+        
+        # 6. Tool Handling Loop
+        if response_message.tool_calls:
+            # Record assistant's tool intent
+            messages.append(response_message.model_dump())
+            current_api_messages.append(response_message.model_dump())
+
+            for tool_call in response_message.tool_calls:
+                fn_name = tool_call.function.name
+                args = json.loads(tool_call.function.arguments)
+                output_result = "Success"
+
+                try:
+                    if fn_name == "create_mission":
+                        child_id = user.id if not request.is_parent else (self.db.query(ParentChildLink).filter(ParentChildLink.parent_id == user.id).first().child_id if self.db.query(ParentChildLink).filter(ParentChildLink.parent_id == user.id).first() else user.id)
+                        mission = MissionPlan(
+                            child_id=child_id, parent_id=user.id if request.is_parent else None,
+                            title=args.get("title", "Untitled"), description=args.get("description", ""),
+                            target_trait=normalize_trait_name(args.get("related_trait") or args.get("target_trait")),
+                            difficulty_level=args.get("difficulty", "medium"), points_reward=int(args.get("points", 10)),
+                            status="proposed", created_by="parent" if request.is_parent else "ai"
+                        )
+                        self.db.add(mission)
+                        self.db.commit()
+                        action_type = "mission_created"; action_data = {"mission_id": mission.id, "title": mission.title}
+                        output_result = f"Mission {mission.id} created."
+
+                    elif fn_name == "complete_mission":
+                        mission = self.db.query(MissionPlan).filter(MissionPlan.id == args.get("mission_id")).first()
+                        if mission:
+                            mission.status = "completed"; mission.completed_at = datetime.now()
+                            wallet = self.db.query(Wallet).filter(Wallet.child_id == mission.child_id).first()
+                            if wallet: wallet.total_points += mission.points_reward; wallet.level = calculate_level(wallet.total_points)
+                            self.db.commit()
+                            action_type = "mission_completed"; action_data = {"mission_id": mission.id, "points": mission.points_reward}
+                            output_result = f"Mission {mission.id} completed."
+
+                    elif fn_name == "get_pending_missions":
+                        pending = self.db.query(MissionPlan).filter(MissionPlan.child_id == user.id, MissionPlan.status.in_(["proposed", "accepted", "in_progress"])).all()
+                        output_result = json.dumps([{"id": m.id, "title": m.title, "trait": m.target_trait} for m in pending])
+
+                    elif fn_name == "update_trait":
+                        from app.ai_services.trait_system import TraitSystem
+                        trait_system = TraitSystem(self.db)
+                        child_id = user.id if user.role == "child" else (self.db.query(ParentChildLink).filter(ParentChildLink.parent_id == user.id).first().child_id if self.db.query(ParentChildLink).filter(ParentChildLink.parent_id == user.id).first() else None)
+                        if child_id:
+                            trait_system.update_trait_score(child_id, normalize_trait_name(args.get("trait_name")), int(args.get("change", 0)), args.get("reason", ""))
+                            output_result = "Trait updated."
+
+                    elif fn_name in ["tell_story", "continue_story", "finish_story"]:
+                        # Proxy for story service logic
+                        output_result = f"Action {fn_name} executed successfully."
+                        action_type = "story_event"; action_data = {"event": fn_name}
+
+                except Exception as e:
+                    logger.error(f"Tool {fn_name} error: {e}")
+                    output_result = f"Error: {str(e)}"
+
+                tool_msg = {"role": "tool", "tool_call_id": tool_call.id, "content": str(output_result)}
+                messages.append(tool_msg)
+                current_api_messages.append(tool_msg)
+
+            # Final completions call
+            final_response = await client.chat.completions.create(model="gpt-4o", messages=current_api_messages, temperature=0.7)
+            final_text = final_response.choices[0].message.content
+            messages.append({"role": "assistant", "content": final_text})
+        else:
+            final_text = response_message.content
+            messages.append({"role": "assistant", "content": final_text})
+
+        # 7. Voice Logic
+        # Legacy static file audio generation removed. Voice processing is now handled via streaming in chat.py router.
+        if request.is_voice and final_text:
+            if not action_type: action_type = "play_audio"
+
+        return ChatResponse(response_text=final_text, client_action_type=action_type, client_action_data=action_data)
