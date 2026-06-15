@@ -606,7 +606,7 @@ async def get_mission_trait_impact(
             .all()
         )
 
-        trait_lookup = {ts.trait_name: ts.current_score for ts in trait_scores}
+        trait_lookup = {ts.trait_name: ts.score for ts in trait_scores}
 
         # Group missions by target trait
         mission_impact = {}
@@ -621,8 +621,8 @@ async def get_mission_trait_impact(
 
             mission_impact[trait]["completed_missions"] += 1
             mission_impact[trait]["missions"].append({
-                "title": mission.mission_title,
-                "completed_at": mission.updated_at.isoformat(),
+                "title": mission.title,
+                "completed_at": (mission.completed_at or mission.created_at).isoformat(),
             })
 
         return {
