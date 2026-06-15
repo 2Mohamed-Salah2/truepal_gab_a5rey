@@ -13,6 +13,7 @@ from ..models.models import (
     StorySession,
     TraitScore,
     Wallet,
+    ChatMessage,
 )
 from ..schemas.schemas import ChatRequest, ChatResponse
 from ..ai_services.voice_adapter import VoiceConstraintAdapter
@@ -336,16 +337,50 @@ class CoreAIEngineV3:
         except Exception as e:
             logger.error(f"Emotion analysis failed: {e}")
 
+    def _load_today_messages(self, user: User, child_id: int | None) -> list:
+        """Rehydrate today's conversation from the persisted ChatMessage rows."""
+        rows = (
+            self.db.query(ChatMessage)
+            .filter(
+                ChatMessage.user_id == user.id,
+                ChatMessage.conversation_date == date.today(),
+            )
+            .order_by(ChatMessage.created_at.asc())
+            .all()
+        )
+        history = []
+        for r in rows:
+            history.append({"role": r.role, "content": r.content})
+        return history
+
+    def _persist_message(self, user: User, role: str, content: str, is_parent: bool,
+                         child_id: int | None = None, content_type: str = "text",
+                         media_url: str | None = None) -> None:
+        try:
+            self.db.add(ChatMessage(
+                user_id=user.id,
+                child_id=child_id,
+                role=role,
+                content_type=content_type,
+                content=content or "",
+                media_url=media_url,
+                conversation_date=date.today(),
+                is_parent=is_parent,
+            ))
+            self.db.commit()
+        except Exception as e:
+            logger.error(f"Failed to persist chat message: {e}")
+            self.db.rollback()
+
     async def process_message(self, request: ChatRequest) -> ChatResponse:
         user = self.db.query(User).filter(User.id == request.user_id).first()
         if not user: raise ValueError("User not found")
 
-        # 1. Thread Management
-        thread_id = self._get_daily_thread_id(user)
-        if thread_id not in IN_MEMORY_THREADS:
-            IN_MEMORY_THREADS[thread_id] = []
-        
-        messages = IN_MEMORY_THREADS[thread_id]
+        # 1. Thread Management (DB-backed so the chat survives restarts and can be
+        #    rehydrated when the user returns). The in-memory dict is no longer the
+        #    source of truth.
+        self._get_daily_thread_id(user)
+        messages = self._load_today_messages(user, request.target_child_id)
 
         # 2. Build Dynamic System Instructions (Exact Persona Logic)
         system_instructions = self._build_system_instructions(
@@ -389,6 +424,14 @@ class CoreAIEngineV3:
         else:
             # Standard text-only fallback
             messages.append({"role": "user", "content": full_user_content})
+
+        # Persist the user's message (text or image) for rehydration + memory.
+        self._persist_message(
+            user, "user", request.message, request.is_parent,
+            child_id=request.target_child_id,
+            content_type="image" if getattr(request, 'image_url', None) else ("audio" if request.is_voice else "text"),
+            media_url=getattr(request, 'image_url', None),
+        )
         
         current_api_messages.extend(messages)
 
@@ -447,8 +490,24 @@ class CoreAIEngineV3:
                 output_result = "Success"
 
                 try:
+                    # Resolve the target child for parent-mode actions, by name/features.
+                    def _resolve_target_child_id():
+                        if not request.is_parent:
+                            return user.id
+                        resolved = self._resolve_child(user.id, args.get("child_ref"))
+                        if resolved:
+                            return resolved.id
+                        # Fall back to UI-selected child if provided
+                        return request.target_child_id
+
                     if fn_name == "create_mission":
-                        child_id = user.id if not request.is_parent else (self.db.query(ParentChildLink).filter(ParentChildLink.parent_id == user.id).first().child_id if self.db.query(ParentChildLink).filter(ParentChildLink.parent_id == user.id).first() else user.id)
+                        child_id = _resolve_target_child_id()
+                        if request.is_parent and not child_id:
+                            output_result = "Could not tell which child this is for. Ask the parent to clarify the child's name."
+                            tool_msg = {"type": "function_call_output", "call_id": tc.call_id, "output": str(output_result)}
+                            messages.append(tool_msg)
+                            current_api_messages.append(tool_msg)
+                            continue
                         mission = MissionPlan(
                             child_id=child_id, parent_id=user.id if request.is_parent else None,
                             title=args.get("title", "Untitled"), description=args.get("description", ""),
@@ -473,16 +532,39 @@ class CoreAIEngineV3:
                             output_result = f"Mission {mission.id} completed."
 
                     elif fn_name == "get_pending_missions":
-                        pending = self.db.query(MissionPlan).filter(MissionPlan.child_id == user.id, MissionPlan.status.in_(["proposed", "accepted", "in_progress"])).all()
-                        output_result = json.dumps([{"id": m.id, "title": m.title, "trait": m.target_trait} for m in pending])
+                        target_id = _resolve_target_child_id()
+                        if request.is_parent and not target_id:
+                            output_result = "Ambiguous child. Ask the parent which child they mean."
+                        else:
+                            pending = self.db.query(MissionPlan).filter(MissionPlan.child_id == target_id, MissionPlan.status.in_(["proposed", "accepted", "in_progress"])).all()
+                            output_result = json.dumps([{"id": m.id, "title": m.title, "trait": m.target_trait} for m in pending])
+
+                    elif fn_name == "get_child_status":
+                        resolved = self._resolve_child(user.id, args.get("child_ref"))
+                        if not resolved:
+                            output_result = "Could not identify that child. Ask the parent to clarify by name."
+                        else:
+                            traits = self._get_child_traits(resolved.id)
+                            pending = self.db.query(MissionPlan).filter(MissionPlan.child_id == resolved.id, MissionPlan.status.in_(["proposed", "accepted", "in_progress"])).all()
+                            from app.models.models import Alert
+                            alerts = self.db.query(Alert).filter(Alert.child_id == resolved.id, Alert.is_read == False).count()
+                            output_result = json.dumps({
+                                "name": resolved.name,
+                                "age": self._calc_age(resolved.date_of_birth),
+                                "traits": traits,
+                                "pending_missions": [{"id": m.id, "title": m.title, "trait": m.target_trait} for m in pending],
+                                "unread_alerts": alerts,
+                            })
 
                     elif fn_name == "update_trait":
                         from app.ai_services.trait_system import TraitSystem
                         trait_system = TraitSystem(self.db)
-                        child_id = user.id if user.role == "child" else (self.db.query(ParentChildLink).filter(ParentChildLink.parent_id == user.id).first().child_id if self.db.query(ParentChildLink).filter(ParentChildLink.parent_id == user.id).first() else None)
+                        child_id = _resolve_target_child_id()
                         if child_id:
                             trait_system.update_trait_score(child_id, normalize_trait_name(args.get("trait_name")), int(args.get("change", 0)), args.get("reason", ""))
                             output_result = "Trait updated."
+                        else:
+                            output_result = "Ambiguous child. Ask the parent which child they mean."
 
                     elif fn_name in ["tell_story", "continue_story", "finish_story"]:
                         # Proxy for story service logic
@@ -531,6 +613,12 @@ class CoreAIEngineV3:
             messages.append({"role": "assistant", "content": final_text})
         else:
             messages.append({"role": "assistant", "content": final_text})
+
+        # Persist the assistant reply for rehydration + memory.
+        self._persist_message(
+            user, "assistant", final_text, request.is_parent,
+            child_id=request.target_child_id,
+        )
 
         # 7. Voice Logic
         # Legacy static file audio generation removed. Voice processing is now handled via streaming in chat.py router.

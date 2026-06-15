@@ -70,6 +70,7 @@ async def send_message(
             message=chat_request_body.message,
             is_voice=chat_request_body.is_voice,
             is_parent=(current_user.role == "parent"),
+            target_child_id=getattr(chat_request_body, "target_child_id", None),
             image_url=chat_request_body.image_url,
         )
 
