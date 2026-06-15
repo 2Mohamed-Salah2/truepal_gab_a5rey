@@ -14,3 +14,4 @@ pydantic[email]
 psycopg2-binary
 pinecone
 langchain-pinecone
+ddgs
