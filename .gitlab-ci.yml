@@ -1,0 +1,36 @@
+# CI pipeline for TruePal.
+# Runs on merge request events and on the default branch.
+# Currently performs dependency installation and a syntax/compile check of the
+# backend, plus an optional type-check of the mobile app. Extend the `script`
+# sections with real tests (pytest, tsc, etc.) as they are added.
+
+stages:
+  - test
+
+backend-syntax:
+  stage: test
+  image: python:3.11
+  rules:
+    - if: '$CI_PIPELINE_SOURCE == "merge_request_event"'
+    - if: '$CI_COMMIT_BRANCH == "main"'
+  before_script:
+    - cd truepal-backend-main
+    - python -m pip install --upgrade pip
+    - pip install -r requirements.txt
+  script:
+    # Byte-compile every backend module to catch syntax/import-time errors.
+    - python -m compileall app
+
+frontend-typecheck:
+  stage: test
+  image: node:20
+  rules:
+    - if: '$CI_PIPELINE_SOURCE == "merge_request_event"'
+    - if: '$CI_COMMIT_BRANCH == "main"'
+  before_script:
+    - cd trupal2-main
+    - npm ci || npm install
+  script:
+    # Type-check the mobile app without emitting build output.
+    - npx tsc --noEmit
+  allow_failure: true
